@@ -8,7 +8,7 @@ version = "0.1.1"
 description = "Let an agent use a Google Workspace -- Gmail, Drive, Calendar, Docs, Sheets, Directory -- from a CLI, an MCP server, an agent toolpack and skills, with every write gated behind an explicit confirm."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "Apache-2.0" }
+license = { text = "LicenseRef-MITNC-1.0" }
 # Stdlib only at runtime (urllib, json, http.server, hashlib, base64, secrets).
 # A brick that holds someone's mailbox credentials should have the smallest
 # supply chain it can; the one optional extra below is loaded lazily and only
