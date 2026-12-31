@@ -119,9 +119,14 @@ def _tool_args(tool: Tool, ns: argparse.Namespace) -> Dict[str, Any]:
         if p.type == "rows":
             if getattr(ns, "rows_json", None):
                 try:
-                    out["rows"] = json.loads(ns.rows_json)
+                    parsed_rows = json.loads(ns.rows_json)
                 except ValueError as exc:
                     raise ConfigError(f"--rows-json is not valid JSON: {exc}") from exc
+                if not isinstance(parsed_rows, list) or not all(
+                    isinstance(r, list) for r in parsed_rows
+                ):
+                    raise ConfigError("--rows-json must be a JSON list of row lists")
+                out["rows"] = parsed_rows
             elif getattr(ns, "rows", None):
                 out["rows"] = [[c.strip() for c in r.split(",")] for r in ns.rows]
             continue

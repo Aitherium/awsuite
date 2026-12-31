@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import http.server
 import json
 import os
@@ -211,8 +212,9 @@ def _post_form(url: str, fields: Dict[str, str], timeout: float = 30.0) -> Dict[
             detail = ""
         raise AuthError(f"token endpoint refused ({exc.code}): {detail or exc.reason}",
                         exc.code) from exc
-    except urllib.error.URLError as exc:
-        raise AuthError(f"token endpoint unreachable: {exc.reason}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise AuthError(f"token endpoint unreachable: {reason}") from exc
     try:
         return json.loads(raw or b"{}")
     except ValueError as exc:
@@ -349,10 +351,12 @@ def run_loopback_flow(client: Dict[str, str], scope_list: List[str], *,
         server.server_close()
     if not result:
         raise AuthError(f"no redirect within {int(timeout)} s; run login again")
-    if result.get("state") != state:
+    if not hmac.compare_digest(str(result.get("state") or ""), state):
         raise AuthError("state mismatch on the OAuth redirect; refusing the code")
     if "error" in result:
         raise AuthError(f"consent was not granted: {result['error']}")
+    if not result.get("code"):
+        raise AuthError("OAuth redirect carried no authorization code")
     return exchange_code(client, result["code"], verifier, redirect_uri)
 
 
@@ -519,7 +523,10 @@ class CommandTokenSource(TokenSource):
         self._exp = 0.0
 
     def _run(self) -> None:
-        argv = self.command if os.name == "nt" else shlex.split(self.command)
+        try:
+            argv = self.command if os.name == "nt" else shlex.split(self.command)
+        except ValueError as exc:
+            raise AuthError(f"--token-cmd has invalid quoting: {exc}") from exc
         try:
             r = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8",
                                timeout=30, check=False, shell=False)
@@ -663,8 +670,13 @@ class WorkspaceTokenSource(TokenSource):
             j = {}
         detail = str(j.get("detail") or "")[:300]
         if code == 401:
-            return AuthError(f"the workspace refused the bearer in ${self.bearer_env} (401): "
-                             f"sign in to the workspace again and refresh it", 401)
+            if self.bearer_env:
+                src = f"in ${self.bearer_env}"
+                fix = "sign in to the workspace again and refresh it"
+            else:
+                src = "from adk login (~/.aither/auth.json)"
+                fix = "run `adk login` again to refresh your Aither login"
+            return AuthError(f"the workspace refused the bearer {src} (401): {fix}", 401)
         if code == 403:
             return AuthError(f"the workspace refused the token hand-off (403): "
                              f"{detail or 'forbidden'}. A workspace admin must enable CLI "
@@ -692,8 +704,9 @@ class WorkspaceTokenSource(TokenSource):
             except (OSError, AttributeError):
                 body = b""
             raise self._refused(exc.code, body) from None
-        except urllib.error.URLError as exc:
-            raise AuthError(f"workspace {self.base} unreachable: {exc.reason}") from None
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            raise AuthError(f"workspace {self.base} unreachable: {reason}") from None
         try:
             j = json.loads(raw or b"{}")
         except ValueError:
@@ -869,8 +882,9 @@ def status(profile: "str | None" = None) -> Dict[str, Any]:
         out.update({"key_path": data.get("key_path"), "subject": data.get("subject")})
     elif out["mode"] == "workspace":
         env = str(data.get("bearer_env") or "")
+        tok_val = os.environ.get(env, "").strip() if env else adk_login_token()
         out.update({"workspace": data.get("base"), "bearer_env": env or None,
-                    "bearer": mask(os.environ.get(env, "").strip() or None) if env else "(none)",
+                    "bearer": mask(tok_val or None),
                     "scopes_granted": None, "missing_scopes": []})
     else:
         out["token_cmd"] = data.get("token_cmd") or None

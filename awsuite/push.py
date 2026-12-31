@@ -61,12 +61,18 @@ def multipart(fields: Dict[str, str], file_field: str, filename: str, content: b
     """(body, content_type) for a multipart/form-data upload."""
     boundary = "awsuite-" + uuid.uuid4().hex
     parts: List[bytes] = []
+
+    def _clean(val: str) -> str:
+        return val.replace('"', "'").replace("\r", " ").replace("\n", " ")
+
     for k, v in fields.items():
-        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n'
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{_clean(k)}"\r\n\r\n'
                      f"{v}\r\n".encode("utf-8"))
-    safe = filename.replace('"', "'").replace("\r", " ").replace("\n", " ")
-    parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{file_field}"; '
-                 f'filename="{safe}"\r\nContent-Type: {mime}\r\n\r\n'.encode("utf-8"))
+    safe = _clean(filename)
+    safe_field = _clean(file_field)
+    safe_mime = mime.replace("\r", " ").replace("\n", " ")
+    parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{safe_field}"; '
+                 f'filename="{safe}"\r\nContent-Type: {safe_mime}\r\n\r\n'.encode("utf-8"))
     parts.append(content)
     parts.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
     return b"".join(parts), f"multipart/form-data; boundary={boundary}"

@@ -276,3 +276,42 @@ def test_error_info_tolerates_non_json():
     assert "Bad Gateway" in msg and reasons == []
     assert json.loads(json.dumps(GoogleProvider._error_info(b'{"error":"invalid_grant"}'))) == [
         "invalid_grant", ["invalid_grant"]]
+
+
+def test_resource_ids_escape_slashes_in_paths(provider, net):
+    net.add({"id": "m", "payload": {"headers": []}})
+    provider.mail_read("../drafts")
+    assert "%2F" in net.calls[-1].url
+
+    net.add({"id": "f", "name": "N", "mimeType": "text/plain"})
+    provider.drive_get("../secret")
+    assert "%2F" in net.calls[-1].url
+
+
+def test_mail_and_multipart_reject_header_injection(provider):
+    from awsuite import push
+    from awsuite.errors import ConfigError
+
+    with pytest.raises(ConfigError, match="CR or LF"):
+        provider.build_raw(["a@x.com"], "Subj\r\nBcc: evil@y.com", "body")
+
+    body, _ = push.multipart({"doc\r\ntype": "x"}, "file", "a.txt", b"hi", "text/plain\r\nX-Bad: 1")
+    assert b"\r\nX-Bad: 1" not in body
+
+
+def test_non_json_200_raises_api_error(provider, net):
+    net.add(b"<html>proxy error</html>", 200)
+    with pytest.raises(ApiError, match="non-JSON"):
+        provider.mail_labels()
+
+
+def test_tools_check_args_rejects_malformed_integer_and_cli_rows_json():
+    from awsuite import cli, tools
+    from awsuite.errors import ConfigError
+
+    with pytest.raises(ConfigError, match="integer"):
+        tools.call_tool("suite_mail_search", {"query": "x", "max_results": "--5"})
+    with pytest.raises(ConfigError, match="integer"):
+        tools.call_tool("suite_mail_search", {"query": "x", "max_results": True})
+    assert cli.main(["sheets", "append", "S1", "A1", "--rows-json", '{"not":"a list"}']) == 2
+

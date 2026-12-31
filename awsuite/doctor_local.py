@@ -58,12 +58,16 @@ def _check_profiles() -> List[Dict[str, str]]:
             continue
         if st.get("mode") == "workspace":
             env = st.get("bearer_env") or ""
-            have = bool(env and os.environ.get(env, "").strip())
+            if env:
+                have = bool(os.environ.get(env, "").strip())
+                src = f"bearer from ${env} " + ("(set)" if have else "(NOT set: export it before a call)")
+            else:
+                have = bool(_auth.adk_login_token())
+                src = ("bearer from adk login (~/.aither/auth.json) (set)"
+                       if have else "no adk login found (run `adk login` or pass --bearer-env)")
             out.append({"name": f"workspace:{name}", "status": "ok" if have else "warn",
                         "detail": f"borrows the Google connection of {st.get('workspace')}; "
-                                  f"bearer from ${env or '(none)'} "
-                                  + ("(set)" if have else "(NOT set: export it before a call)")
-                                  + "; an admin must allow CLI hand-off in Connectors"})
+                                  f"{src}; an admin must allow CLI hand-off in Connectors"})
         missing = st.get("missing_scopes") or []
         if st.get("scopes_granted") is None:
             out.append({"name": f"scopes:{name}", "status": "warn",

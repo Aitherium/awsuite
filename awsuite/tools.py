@@ -335,8 +335,17 @@ def _check_args(tool: Tool, args: Dict[str, Any]) -> Dict[str, Any]:
         t = known[name].type
         if t == "array" and isinstance(v, str):
             clean[name] = [x.strip() for x in v.split(",") if x.strip()]
-        elif t == "integer" and isinstance(v, str) and v.strip().lstrip("-").isdigit():
-            clean[name] = int(v)
+        elif t == "integer":
+            if isinstance(v, bool):
+                raise ConfigError(f"{tool.name}: argument {name!r} must be an integer")
+            if isinstance(v, str):
+                s = v.strip()
+                if s.startswith("-") and s[1:].isdigit() or s.isdigit():
+                    clean[name] = int(s)
+                else:
+                    raise ConfigError(f"{tool.name}: argument {name!r} must be an integer, got {v!r}")
+            elif not isinstance(v, int):
+                raise ConfigError(f"{tool.name}: argument {name!r} must be an integer, got {v!r}")
     return clean
 
 
