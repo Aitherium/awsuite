@@ -28,7 +28,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from .. import scopes as _scopes
 from ..auth import TokenSource
-from ..errors import ApiError, AuthError, NotFound, RateLimited, ScopeError
+from ..errors import ApiError, AuthError, ConfigError, NotFound, RateLimited, ScopeError
 
 GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me"
 DRIVE = "https://www.googleapis.com/drive/v3"
@@ -91,7 +91,7 @@ class GoogleProvider:
     def _backoff(self, attempt: int, retry_after: "str | None") -> float:
         if retry_after:
             try:
-                return min(float(retry_after), self.backoff_cap * 4)
+                return max(0.0, min(float(retry_after), self.backoff_cap * 4))
             except ValueError:
                 _ = None
         return min(self.backoff_cap, 0.5 * (2 ** attempt)) + random.uniform(0, 0.25)
@@ -150,7 +150,10 @@ class GoogleProvider:
                     body = resp.read()
                 if raw:
                     return body
-                return json.loads(body) if body else {}
+                try:
+                    return json.loads(body) if body else {}
+                except ValueError as exc:
+                    raise ApiError("provider answered non-JSON body") from exc
             except urllib.error.HTTPError as exc:
                 status = exc.code
                 try:
@@ -189,12 +192,13 @@ class GoogleProvider:
                         raise RateLimited(f"rate limited ({status}) after {attempt + 1} "
                                           f"attempts: {msg}", status) from exc
                 raise ApiError(f"HTTP {status}: {msg}", status) from exc
-            except urllib.error.URLError as exc:
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 if attempt < self.max_retries:
                     self._sleep(self._backoff(attempt, None))
                     attempt += 1
                     continue
-                raise ApiError(f"unreachable: {exc.reason}") from exc
+                reason = getattr(exc, "reason", exc)
+                raise ApiError(f"unreachable: {reason}") from exc
 
     # ------------------------------------------------------------------ gmail
 
@@ -233,7 +237,8 @@ class GoogleProvider:
                                params={"q": query, "maxResults": max(1, min(max_results, 100))})
         out = []
         for m in listing.get("messages") or []:
-            msg = self.request("GET", f"{GMAIL}/messages/{m['id']}", need="mail.read",
+            mid = urllib.parse.quote(str(m["id"]), safe="")
+            msg = self.request("GET", f"{GMAIL}/messages/{mid}", need="mail.read",
                                params={"format": "metadata",
                                        "metadataHeaders": ["From", "To", "Subject", "Date"]})
             h = self._headers(msg.get("payload") or {})
@@ -244,7 +249,7 @@ class GoogleProvider:
         return out
 
     def mail_read(self, message_id: str) -> Dict[str, Any]:
-        msg = self.request("GET", f"{GMAIL}/messages/{urllib.parse.quote(message_id)}",
+        msg = self.request("GET", f"{GMAIL}/messages/{urllib.parse.quote(message_id, safe='')}",
                            need="mail.read", params={"format": "full"})
         payload = msg.get("payload") or {}
         h = self._headers(payload)
@@ -264,6 +269,10 @@ class GoogleProvider:
     def build_raw(to: List[str], subject: str, body: str,
                   cc: Optional[List[str]] = None) -> str:
         """RFC 5322 message, base64url-encoded, as Gmail's `raw` field wants."""
+        for label, vals in (("to", to), ("cc", cc or []), ("subject", [subject])):
+            for item in vals:
+                if "\r" in str(item) or "\n" in str(item):
+                    raise ConfigError(f"mail {label} must not contain CR or LF characters")
         msg = EmailMessage()
         msg["To"] = ", ".join(to)
         if cc:
@@ -317,7 +326,7 @@ class GoogleProvider:
                 "owners": [o.get("emailAddress") for o in f.get("owners") or []]}
 
     def drive_get(self, file_id: str) -> Dict[str, Any]:
-        f = self.request("GET", f"{DRIVE}/files/{urllib.parse.quote(file_id)}",
+        f = self.request("GET", f"{DRIVE}/files/{urllib.parse.quote(file_id, safe='')}",
                          need="drive.read",
                          params={"fields": self._FILE_FIELDS, "supportsAllDrives": "true"})
         return self._file(f)
@@ -326,7 +335,7 @@ class GoogleProvider:
         """Bytes of a file: Google-native types exported, others downloaded."""
         meta = self.drive_get(file_id)
         mime = meta.get("mime_type") or ""
-        fid = urllib.parse.quote(file_id)
+        fid = urllib.parse.quote(file_id, safe="")
         if mime in EXPORTS:
             out_mime, ext = EXPORTS[mime]
             content = self.request("GET", f"{DRIVE}/files/{fid}/export", need="drive.read",
@@ -356,7 +365,7 @@ class GoogleProvider:
 
     def drive_upload(self, name: str, content: bytes, mime_type: str = "",
                      parent: str = "") -> Dict[str, Any]:
-        mime_type = mime_type or "application/octet-stream"
+        mime_type = (mime_type or "application/octet-stream").replace("\r", " ").replace("\n", " ")
         meta: Dict[str, Any] = {"name": name}
         if parent:
             meta["parents"] = [parent]
@@ -393,7 +402,7 @@ class GoogleProvider:
                         query: str = "", max_results: int = 25) -> List[Dict[str, Any]]:
         now = datetime.now(timezone.utc)
         res = self.request(
-            "GET", f"{CALENDAR}/calendars/{urllib.parse.quote(calendar)}/events",
+            "GET", f"{CALENDAR}/calendars/{urllib.parse.quote(calendar, safe='')}/events",
             need="calendar.read", params={
                 "timeMin": time_min or _rfc3339(now),
                 "timeMax": time_max or _rfc3339(now + timedelta(days=7)),
@@ -428,7 +437,8 @@ class GoogleProvider:
             body["location"] = location
         if attendees:
             body["attendees"] = [{"email": a} for a in attendees]
-        e = self.request("POST", f"{CALENDAR}/calendars/{urllib.parse.quote(calendar)}/events",
+        cal_id = urllib.parse.quote(calendar, safe="")
+        e = self.request("POST", f"{CALENDAR}/calendars/{cal_id}/events",
                          need="calendar.write", json_body=body,
                          params={"sendUpdates": "all" if attendees else "none"})
         return self._event(e)
@@ -452,7 +462,8 @@ class GoogleProvider:
         return "".join(out)
 
     def docs_read(self, document_id: str) -> Dict[str, Any]:
-        d = self.request("GET", f"{DOCS}/{urllib.parse.quote(document_id)}", need="docs.read")
+        d = self.request("GET", f"{DOCS}/{urllib.parse.quote(document_id, safe='')}",
+                         need="docs.read")
         return {"document_id": d.get("documentId"), "title": d.get("title", ""),
                 "revision_id": d.get("revisionId"),
                 "text": self._doc_text((d.get("body") or {}).get("content") or [])}
@@ -463,7 +474,8 @@ class GoogleProvider:
 
     def docs_append(self, document_id: str, text: str) -> Dict[str, Any]:
         res = self.request(
-            "POST", f"{DOCS}/{urllib.parse.quote(document_id)}:batchUpdate", need="docs.write",
+            "POST", f"{DOCS}/{urllib.parse.quote(document_id, safe='')}:batchUpdate",
+            need="docs.write",
             json_body={"requests": [{"insertText": {"endOfSegmentLocation": {},
                                                     "text": text}}]})
         return {"document_id": res.get("documentId", document_id),
@@ -473,14 +485,14 @@ class GoogleProvider:
 
     def sheets_read(self, spreadsheet_id: str, range_: str) -> Dict[str, Any]:
         res = self.request(
-            "GET", f"{SHEETS}/{urllib.parse.quote(spreadsheet_id)}/values/"
+            "GET", f"{SHEETS}/{urllib.parse.quote(spreadsheet_id, safe='')}/values/"
                    f"{urllib.parse.quote(range_, safe='')}", need="sheets.read")
         return {"range": res.get("range", range_), "values": res.get("values") or []}
 
     def sheets_append(self, spreadsheet_id: str, range_: str,
                       rows: List[List[str]]) -> Dict[str, Any]:
         res = self.request(
-            "POST", f"{SHEETS}/{urllib.parse.quote(spreadsheet_id)}/values/"
+            "POST", f"{SHEETS}/{urllib.parse.quote(spreadsheet_id, safe='')}/values/"
                     f"{urllib.parse.quote(range_, safe='')}:append", need="sheets.write",
             params={"valueInputOption": "USER_ENTERED", "insertDataOption": "INSERT_ROWS"},
             json_body={"values": rows})

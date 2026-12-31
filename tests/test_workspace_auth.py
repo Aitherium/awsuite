@@ -167,3 +167,24 @@ def test_local_root_profile_is_not_an_aither_login(tmp_path, monkeypatch):
     auth.login("default", "workspace", workspace=BASE)
     with pytest.raises(AuthError, match="adk login"):
         auth.WorkspaceTokenSource(BASE, "", "google").token()
+
+
+def test_adk_login_workspace_status_401_and_doctor(net, tmp_path, monkeypatch):
+    from awsuite import doctor_local
+
+    _adk_auth(tmp_path, monkeypatch, "cloud", "adk-secret-token-value-123456")
+    auth.login("default", "workspace", workspace=BASE)
+    st = auth.status("default")
+    assert st["bearer"] != "(none)"
+    assert "adk-secret-token-value-123456" not in str(st)
+
+    checks = doctor_local._check_profiles()
+    ws = [c for c in checks if c["name"] == "workspace:default"][0]
+    assert ws["status"] == "ok"
+    assert "adk login" in ws["detail"]
+
+    net.add({"detail": "expired"}, 401)
+    with pytest.raises(AuthError, match="adk login") as ei:
+        auth.WorkspaceTokenSource(BASE, "", "google").token()
+    assert "$ " not in str(ei.value)
+
